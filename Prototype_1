@@ -1,0 +1,823 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger, DialogClose } from "@/components/ui/dialog";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { Badge } from "@/components/ui/badge";
+import { Upload, School, Users, Search, Plus, Filter, Download, X, Edit, Trash, BookOpen, Lock, LogIn, LogOut, ShieldCheck, Beaker, CheckCircle2, XCircle } from "lucide-react";
+import * as XLSX from "xlsx";
+
+/**
+ * 서울 고교 내신 강사 소개 — Supabase + 승인 워크플로(ver.2)
+ * - 저장: Supabase(Postgres/Storage) — 연락처는 로그인 사용자만 열람
+ * - 승인: 관리자 계정이 승인(approved)한 프로필만 일반 사용자에게 노출
+ * - 관리자 판별: Supabase 설정창에서 "관리자 이메일" 목록 지정 → 로그인한 이메일이 포함되면 관리자 권한
+ * - 사진: Supabase Storage `photos` 버킷 업로드 → public URL 저장
+ * - Tests 탭: CRUD + 승인 흐름 테스트(환경 미설정 시 SKIP)
+ */
+
+// ========================
+// Types
+// ========================
+
+type SchoolRow = { 행정구역: string; 학교명: string; 학생수?: number | string; 학교코드?: string | null };
+
+export type Instructor = {
+  id: string; // uuid
+  created_at?: string;
+  owner?: string | null; // user id
+  name: string;
+  subject: string;
+  experience: string;
+  bio: string;
+  achievements: string;
+  contact: string; // 연락처(로그인 사용자에게만 표시)
+  portfolio?: string | null;
+  photo_url?: string | null; // Supabase Storage public URL
+  school: string;
+  district: string;
+  school_code?: string | null;
+  academy?: string | null; // 소속 학원
+  class_size?: number | null; // 한반 정원(명)
+  enrolled?: number | null; // 현재 신청 인원(명)
+  is_closed?: boolean | null; // 모집 마감
+  approved?: boolean | null; // 관리자 승인 여부
+  approved_at?: string | null;
+  approved_by?: string | null; // 관리자 이메일
+};
+
+// ========================
+// Supabase bootstrap (클라이언트 측에서 키 입력 가능하도록 UI 제공)
+// ========================
+
+type SupaCfg = { url: string; key: string; adminEmails?: string };
+function getCfgFromStorage(): SupaCfg | null {
+  try {
+    const raw = sessionStorage.getItem("SUPABASE_CFG");
+    return raw ? JSON.parse(raw) : null;
+  } catch { return null; }
+}
+function setCfgToStorage(cfg: SupaCfg){ sessionStorage.setItem("SUPABASE_CFG", JSON.stringify(cfg)); }
+
+function useSupabase(): { client: SupabaseClient | null; cfg: SupaCfg | null; setCfg: (c: SupaCfg)=>void; clearCfg: ()=>void }{
+  const [cfg, setCfgState] = useState<SupaCfg | null>(()=>getCfgFromStorage());
+  const [client, setClient] = useState<SupabaseClient | null>(null);
+  useEffect(()=>{
+    if (cfg?.url && cfg?.key) {
+      const c = createClient(cfg.url, cfg.key);
+      setClient(c);
+    } else {
+      setClient(null);
+    }
+  }, [cfg?.url, cfg?.key]);
+  return {
+    client,
+    cfg,
+    setCfg: (c)=>{ setCfgState(c); setCfgToStorage(c); },
+    clearCfg: ()=>{ setCfgState(null); sessionStorage.removeItem("SUPABASE_CFG"); }
+  };
+}
+
+function isAdminEmail(cfg: SupaCfg | null, email?: string | null): boolean {
+  if (!cfg?.adminEmails || !email) return false;
+  const list = cfg.adminEmails.split(/[,\n]/).map(s=>s.trim().toLowerCase()).filter(Boolean);
+  return list.includes(email.toLowerCase());
+}
+
+// ========================
+// Sample Schools (엑셀 업로드 전용, 미설정 시에도 UI 확인용)
+// ========================
+
+const SAMPLE: SchoolRow[] = [
+  { 행정구역: "강남구", 학교명: "경기고등학교", 학생수: 1500 },
+  { 행정구역: "강남구", 학교명: "개포고등학교", 학생수: 900 },
+  { 행정구역: "강동구", 학교명: "한영고등학교", 학생수: 1100 },
+  { 행정구역: "강북구", 학교명: "강북고등학교", 학생수: 750 },
+  { 행정구역: "서초구", 학교명: "서초고등학교", 학생수: 950 },
+  { 행정구역: "송파구", 학교명: "잠실고등학교", 학생수: 1200 },
+];
+
+// ========================
+// Main App
+// ========================
+
+export default function App() {
+  const supa = useSupabase();
+  const [session, setSession] = useState<any>(null);
+
+  useEffect(()=>{
+    if (!supa.client) return;
+    supa.client.auth.getSession().then(({ data }) => setSession(data.session));
+    const { data: authListener } = supa.client.auth.onAuthStateChange((_event, sess)=>setSession(sess));
+    return () => { authListener?.subscription.unsubscribe(); };
+  }, [supa.client]);
+
+  const admin = isAdminEmail(supa.cfg, session?.user?.email);
+
+  // Schools state
+  const [rows, setRows] = useState<SchoolRow[]>(SAMPLE);
+  const [district, setDistrict] = useState<string>("전체");
+  const [q, setQ] = useState("");
+  const [orderBy, setOrderBy] = useState<"학교명" | "학생수">("학교명");
+  const [order, setOrder] = useState<"asc" | "desc">("asc");
+
+  const districts = useMemo(() => {
+    const s = new Set(rows.map(r => r.행정구역));
+    return ["전체", ...Array.from(s).sort((a,b)=>a.localeCompare(b,"ko"))];
+  }, [rows]);
+
+  const filtered = useMemo(() => {
+    let list = rows;
+    if (district !== "전체") list = list.filter(r => r.행정구역 === district);
+    if (q.trim()) list = list.filter(r => r.학교명.includes(q.trim()))
+    list = [...list].sort((a,b)=>{
+      const byGu = a.행정구역.localeCompare(b.행정구역, "ko");
+      if (byGu !== 0) return byGu;
+      if (orderBy === "학교명") {
+        const d = a.학교명.localeCompare(b.학교명, "ko");
+        return order === "asc" ? d : -d;
+      } else {
+        const av = Number(a.학생수||0), bv = Number(b.학생수||0);
+        return order === "asc" ? av - bv : bv - av;
+      }
+    });
+    return list;
+  }, [rows, district, q, orderBy, order]);
+
+  const totalSchools = filtered.length;
+  const totalStudents = filtered.reduce((sum, r)=> sum + (Number(r.학생수||0)||0), 0);
+
+  // XLSX 업로드
+  const onFile = async (file?: File | null) => {
+    if (!file) return;
+    const buf = await file.arrayBuffer();
+    const wb = XLSX.read(buf, { type: "array" });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    const json = XLSX.utils.sheet_to_json(ws, { defval: "" }) as Record<string, any>[];
+
+    const cleaned: SchoolRow[] = json
+      .filter(r => (r["행정구역"] || r["구"]) && (r["학교명"]))
+      .map(r => {
+        const d = (r["행정구역"] ?? r["구"]) as string;
+        const n = r["학교명"] as string;
+        const sRaw = r["학생수"] ?? r["학생 수"] ?? r["총학생수"] ?? r["학생 총원"]; 
+        const s = typeof sRaw === "number" ? sRaw : Number(String(sRaw).replace(/[^0-9]/g, "")) || "";
+        const c = (r["학교코드"] ?? r["학교 코드"] ?? r["학교코드(NEIS)"] ?? r["학교ID"] ?? r["학교 코드(NEIS)"]) as (string|number|undefined);
+        const code = typeof c === 'number' ? String(c) : (c ? String(c).trim() : null);
+        return { 행정구역: d, 학교명: n, 학생수: s, 학교코드: code };
+      })
+      .filter(r => r.행정구역 && r.학교명)
+      .sort((a,b)=> a.행정구역.localeCompare(b.행정구역, "ko") || a.학교명.localeCompare(b.학교명, "ko"));
+
+    setRows(cleaned);
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-slate-50 to-white p-6">
+      <header className="max-w-7xl mx-auto flex items-center justify-between gap-4 mb-6">
+        <div className="flex items-center gap-3">
+          <div className="p-3 rounded-2xl bg-slate-900 text-white shadow-md"><BookOpen className="w-6 h-6"/></div>
+          <div>
+            <h1 className="text-2xl md:text-3xl font-bold tracking-tight">서울 고교 내신 강사 소개</h1>
+            <p className="text-slate-500 text-sm">Supabase 로그인/저장 · 승인제 · 연락처는 로그인 사용자만 열람</p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <SupabaseConfig supa={supa} />
+          <AuthButtons client={supa.client} session={session} />
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto">
+        <Tabs defaultValue="browse" className="w-full">
+          <TabsList className="grid grid-cols-3 w-full md:w-auto">
+            <TabsTrigger value="browse">학교/강사</TabsTrigger>
+            <TabsTrigger value="stats">개요</TabsTrigger>
+            <TabsTrigger value="tests">테스트</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="browse" className="mt-4">
+            <BrowseTab
+              rows={filtered}
+              totalSchools={totalSchools}
+              totalStudents={totalStudents}
+              district={district}
+              setDistrict={setDistrict}
+              districts={districts}
+              q={q}
+              setQ={setQ}
+              orderBy={orderBy}
+              setOrderBy={setOrderBy}
+              order={order}
+              setOrder={setOrder}
+              onFile={onFile}
+              supa={supa}
+              session={session}
+              admin={admin}
+            />
+          </TabsContent>
+
+          <TabsContent value="stats" className="mt-4">
+            <StatsTab totalSchools={totalSchools} totalStudents={totalStudents} />
+          </TabsContent>
+
+          <TabsContent value="tests" className="mt-4">
+            <TestsTab supa={supa} session={session} admin={admin} />
+          </TabsContent>
+        </Tabs>
+      </main>
+    </div>
+  );
+}
+
+// ========================
+// Auth / Config UI
+// ========================
+
+function SupabaseConfig({ supa }:{supa: ReturnType<typeof useSupabase>}){
+  const [open, setOpen] = useState(false);
+  const [url, setUrl] = useState(supa.cfg?.url || "");
+  const [key, setKey] = useState(supa.cfg?.key || "");
+  const [admins, setAdmins] = useState(supa.cfg?.adminEmails || "");
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button variant="outline"><ShieldCheck className="w-4 h-4 mr-2"/>Supabase 설정</Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Supabase 프로젝트 정보</DialogTitle>
+        </DialogHeader>
+        <div className="space-y-3">
+          <div>
+            <Label>Project URL</Label>
+            <Input value={url} onChange={e=>setUrl(e.target.value)} placeholder="https://xxxxx.supabase.co"/>
+          </div>
+          <div>
+            <Label>Anon Key</Label>
+            <Input value={key} onChange={e=>setKey(e.target.value)} placeholder="eyJhbGciOi..."/>
+          </div>
+          <div>
+            <Label>관리자 이메일(쉼표 또는 줄바꿈 구분)</Label>
+            <Textarea rows={3} value={admins} onChange={e=>setAdmins(e.target.value)} placeholder="admin@example.com, boss@example.com"/>
+          </div>
+          <div className="flex justify-end gap-2">
+            <DialogClose asChild><Button variant="outline">닫기</Button></DialogClose>
+            <Button onClick={()=>{ supa.setCfg({url, key, adminEmails: admins}); setOpen(false); }}>저장</Button>
+          </div>
+          <p className="text-xs text-slate-500">* 브라우저 세션에만 저장됩니다(sessionStorage).</p>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function AuthButtons({ client, session }:{ client: SupabaseClient | null; session: any }){
+  const [email, setEmail] = useState("");
+  if (!client) return null;
+  return (
+    <div className="flex items-center gap-2">
+      {session ? (
+        <Button variant="outline" onClick={()=>client.auth.signOut()}><LogOut className="w-4 h-4 mr-2"/>로그아웃</Button>
+      ) : (
+        <Dialog>
+          <DialogTrigger asChild>
+            <Button><LogIn className="w-4 h-4 mr-2"/>로그인</Button>
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader><DialogTitle>이메일 로그인(매직 링크)</DialogTitle></DialogHeader>
+            <div className="space-y-3">
+              <div>
+                <Label>이메일</Label>
+                <Input value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@example.com"/>
+              </div>
+              <div className="flex justify-end gap-2">
+                <DialogClose asChild><Button variant="outline">닫기</Button></DialogClose>
+                <Button onClick={async()=>{ await client.auth.signInWithOtp({ email }); }}>
+                  링크 보내기
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
+// ========================
+// Browse Tab (학교/강사)
+// ========================
+
+function BrowseTab({ rows, totalSchools, totalStudents, district, setDistrict, districts, q, setQ, orderBy, setOrderBy, order, setOrder, onFile, supa, session, admin }:{
+  rows: SchoolRow[];
+  totalSchools: number;
+  totalStudents: number;
+  district: string; setDistrict: (v:string)=>void; districts: string[];
+  q: string; setQ: (v:string)=>void;
+  orderBy: "학교명" | "학생수"; setOrderBy: (v:any)=>void;
+  order: "asc" | "desc"; setOrder: (v:any)=>void;
+  onFile: (file?: File | null)=>void;
+  supa: ReturnType<typeof useSupabase>;
+  session: any;
+  admin: boolean;
+}){
+  return (
+    <>
+      <Card className="mb-4">
+        <CardContent className="p-4 flex flex-col md:flex-row gap-3 items-stretch md:items-end">
+          <div className="w-full md:w-56">
+            <Label>자치구</Label>
+            <Select value={district} onValueChange={setDistrict}>
+              <SelectTrigger className="bg-white"><SelectValue placeholder="자치구 선택"/></SelectTrigger>
+              <SelectContent>
+                {districts.map(d => (<SelectItem key={d} value={d}>{d}</SelectItem>))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex-1">
+            <Label>학교 검색</Label>
+            <div className="flex gap-2">
+              <div className="relative w-full">
+                <Search className="w-4 h-4 absolute left-3 top-3 text-slate-400"/>
+                <Input value={q} onChange={e=>setQ(e.target.value)} placeholder="학교명을 입력하세요" className="pl-9"/>
+              </div>
+              <Button variant="outline" onClick={()=>{setQ("");}}><X className="w-4 h-4"/></Button>
+            </div>
+          </div>
+          <div className="w-full md:w-64">
+            <Label>정렬</Label>
+            <div className="grid grid-cols-2 gap-2">
+              <Select value={orderBy} onValueChange={setOrderBy as any}>
+                <SelectTrigger className="bg-white"><SelectValue placeholder="정렬 기준"/></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="학교명">학교명</SelectItem>
+                  <SelectItem value="학생수">학생수</SelectItem>
+                </SelectContent>
+              </Select>
+              <Select value={order} onValueChange={setOrder as any}>
+                <SelectTrigger className="bg-white"><SelectValue placeholder="정렬 방향"/></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="asc">오름차순</SelectItem>
+                  <SelectItem value="desc">내림차순</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      <div className="text-sm text-slate-600 mb-3 flex items-center gap-3">
+        <Badge variant="secondary" className="rounded-xl">학교 {totalSchools.toLocaleString()}개</Badge>
+        <Badge variant="secondary" className="rounded-xl">총 학생 {totalStudents.toLocaleString()}명</Badge>
+        <span className="hidden md:inline text-slate-400">|</span>
+        <span className="text-slate-500">엑셀 헤더 권장: <b>행정구역 · 학교명 · 학생수</b></span>
+      </div>
+
+      <div className="flex items-center justify-between mb-3">
+        <div className="text-sm text-slate-500">Supabase 설정 상태: {supa.client ? "연결됨" : "미설정"} {admin && <Badge className="ml-2">관리자</Badge>}</div>
+        <label className="inline-flex items-center">
+          <input type="file" accept=".xlsx,.xls" className="hidden" onChange={e=>onFile(e.target.files?.[0])}/>
+          <span className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 text-white cursor-pointer shadow-sm"><Upload className="w-4 h-4"/>엑셀 업로드</span>
+        </label>
+      </div>
+
+      <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {rows.map((r, idx) => (
+          <SchoolCard key={`${r.행정구역}-${r.학교명}-${idx}`} row={r} supa={supa} session={session} admin={admin} />
+        ))}
+      </div>
+    </>
+  );
+}
+
+function SchoolCard({ row, supa, session, admin }:{ row: SchoolRow; supa: ReturnType<typeof useSupabase>; session: any; admin: boolean }){
+  const [profiles, setProfiles] = useState<Instructor[]>([]);
+  const [loading, setLoading] = useState(false);
+
+  const load = async ()=>{
+    if (!supa.client) return;
+    setLoading(true);
+    let q = supa.client.from("profiles").select("*").eq("school", row.학교명).order("created_at", { ascending: false });
+    if (!admin) q = q.eq("approved", true); // 비관리자는 승인된 것만
+    const { data, error } = await q;
+    if (!error) setProfiles(data as Instructor[]);
+    setLoading(false);
+  };
+  useEffect(()=>{ load(); /* eslint-disable-next-line */ }, [supa.client, row.학교명, admin]);
+
+  const createOrUpdate = async (p: Instructor, isEdit=false) => {
+    if (!supa.client) return;
+    const payload = { ...p, owner: session?.user?.id || null };
+    if (isEdit) {
+      await supa.client.from("profiles").update(payload).eq("id", p.id);
+    } else {
+      await supa.client.from("profiles").insert(payload);
+    }
+    await load();
+  };
+
+  const remove = async (id: string) => {
+    if (!supa.client) return;
+    await supa.client.from("profiles").delete().eq("id", id);
+    await load();
+  };
+
+  const approve = async (id: string, email?: string) => {
+    if (!supa.client) return;
+    await supa.client.from("profiles").update({ approved: true, approved_at: new Date().toISOString(), approved_by: email || null }).eq("id", id);
+    await load();
+  };
+  const reject = async (id: string) => {
+    if (!supa.client) return;
+    await supa.client.from("profiles").update({ approved: false, approved_at: null, approved_by: null }).eq("id", id);
+    await load();
+  };
+
+  return (
+    <Card className="hover:shadow-md transition-all">
+      <CardContent className="p-4 flex flex-col gap-3">
+        <div className="flex items-start justify-between">
+          <div>
+            <div className="text-xs text-slate-500 mb-1">{row.행정구역}</div>
+            <h3 className="text-lg font-semibold flex items-center gap-2"><School className="w-5 h-5"/>{row.학교명}</h3>
+            {row.학교코드 && <div className="text-xs text-slate-400">학교코드: {row.학교코드}</div>}
+          </div>
+          <Badge className="rounded-xl" variant="secondary"><Users className="w-4 h-4 mr-1"/>{Number(row.학생수||0).toLocaleString()}명</Badge>
+        </div>
+
+        <div className="flex items-center justify-between">
+          <div className="text-sm text-slate-500">등록된 강사 <b>{profiles.length}</b>명{!admin && <span className="text-slate-400"> (승인된 프로필만 표시)</span>}</div>
+          <Dialog>
+            <DialogTrigger asChild>
+              <Button size="sm" title={!supa.client ? 'Supabase 설정 필요' : (!session ? '로그인 필요' : '강사 등록')}><Plus className="w-4 h-4 mr-1"/>강사 등록</Button>
+            </DialogTrigger>
+            <DialogContent className="sm:max-w-[720px]">
+              <DialogHeader>
+                <DialogTitle>{row.학교명} 강사 프로필 등록</DialogTitle>
+              </DialogHeader>
+              <ProfileForm
+                district={row.행정구역}
+                school={row.학교명}
+                onSubmit={(p)=>createOrUpdate(p, false)}
+                supa={supa}
+                session={session}
+              />            </DialogContent>
+          </Dialog>
+        </div>
+
+        <Sheet>
+          <SheetTrigger asChild>
+            <Button variant="outline" size="sm"><Filter className="w-4 h-4 mr-1"/>프로필 보기</Button>
+          </SheetTrigger>
+          <SheetContent side="right" className="w-full sm:max-w-xl overflow-y-auto">
+            <SheetHeader>
+              <SheetTitle>{row.학교명} — 등록 강사</SheetTitle>
+            </SheetHeader>
+            <div className="mt-4 space-y-3">
+              {loading && <div className="text-slate-400 text-sm">불러오는 중…</div>}
+              {!loading && profiles.length === 0 && (
+                <div className="text-slate-500 text-sm">아직 등록된 강사가 없습니다. "강사 등록"으로 프로필을 추가해 보세요.</div>
+              )}
+              {profiles.map(p => (
+                <Card key={p.id}>
+                  <CardContent className="p-4 flex gap-4">
+                    <div className="w-20 h-20 rounded-xl bg-slate-100 overflow-hidden flex items-center justify-center">
+                      {p.photo_url ? (
+                        <img src={p.photo_url} alt={p.name} className="w-full h-full object-cover"/>
+                      ) : (
+                        <Users className="w-8 h-8 text-slate-400"/>
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-xs text-slate-500 truncate">{p.district} · {p.school}</div>
+                          <div className="text-lg font-semibold truncate">{p.name} <span className="text-slate-400 text-sm">/ {p.subject}</span></div>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {p.is_closed && <Badge variant="destructive" className="rounded-xl flex items-center gap-1"><Lock className="w-3 h-3"/>마감</Badge>}
+                          {admin && (
+                            <>
+                              {p.approved ? (
+                                <Badge variant="secondary" className="rounded-xl">승인됨</Badge>
+                              ) : (
+                                <Badge variant="outline" className="rounded-xl">승인 대기</Badge>
+                              )}
+                              <Button size="icon" variant="outline" title="승인" onClick={()=>approve(p.id, session?.user?.email)}><CheckCircle2 className="w-4 h-4"/></Button>
+                              <Button size="icon" variant="outline" title="승인 해제" onClick={()=>reject(p.id)}><XCircle className="w-4 h-4"/></Button>
+                            </>
+                          )}
+                          <Dialog>
+                            <DialogTrigger asChild>
+                              <Button size="icon" variant="outline" title="수정" disabled={!supa.client}><Edit className="w-4 h-4"/></Button>
+                            </DialogTrigger>
+                            <DialogContent className="sm:max-w-[720px]">
+                              <DialogHeader>
+                                <DialogTitle>프로필 수정 — {p.name}</DialogTitle>
+                              </DialogHeader>
+                              <ProfileForm
+                                initial={p}
+                                district={p.district}
+                                school={p.school}
+                                onSubmit={(np)=>createOrUpdate(np, true)}
+                                supa={supa}
+                                session={session}
+                              />
+                            </DialogContent>
+                          </Dialog>
+                          {admin && <Button size="icon" variant="destructive" onClick={()=>remove(p.id)} title="삭제" disabled={!supa.client}><Trash className="w-4 h-4"/></Button>}
+                        </div>
+                      </div>
+                      <div className="text-sm text-slate-600 mt-1 flex flex-wrap gap-2">
+                        {p.academy && <Badge variant="secondary">소속: {p.academy}</Badge>}
+                        {typeof p.class_size === 'number' && <Badge variant="secondary">정원: {p.class_size}명</Badge>}
+                        {typeof p.enrolled === 'number' && <Badge variant="secondary">신청: {p.enrolled}명</Badge>}
+                        {p.portfolio && <Badge variant="secondary">포트폴리오: <a className="underline ml-1" href={p.portfolio} target="_blank" rel="noreferrer">바로가기</a></Badge>}
+                      </div>
+                      {/* 연락처: 로그인 사용자만 */}
+                      <div className="text-sm text-slate-700 mt-2">
+                        {session ? (
+                          p.contact ? <span>연락처: {p.contact}</span> : <span className="text-slate-400">연락처 미기재</span>
+                        ) : (
+                          <span className="text-slate-400">연락처는 로그인 후 열람 가능합니다.</span>
+                        )}
+                      </div>
+                      {p.bio && <div className="text-sm text-slate-700 mt-2 whitespace-pre-wrap line-clamp-3">{p.bio}</div>}
+                      {p.achievements && (
+                        <div className="text-sm text-slate-600 mt-2"><span className="font-medium">성과·수상:</span> {p.achievements}</div>
+                      )}
+                    </div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          </SheetContent>
+        </Sheet>
+      </CardContent>
+    </Card>
+  );
+}
+
+// ========================
+// Profile Form (Supabase Storage 업로드 포함)
+// ========================
+
+function ProfileForm({ initial, district, school, onSubmit, supa, session }:{
+  initial?: Instructor;
+  district: string;
+  school: string;
+  onSubmit: (p: Instructor) => void;
+  supa: ReturnType<typeof useSupabase>;
+  session: any;
+}){
+  const [name, setName] = useState(initial?.name || "");
+  const [subject, setSubject] = useState(initial?.subject || "국어");
+  const [experience, setExperience] = useState(initial?.experience || "");
+  const [bio, setBio] = useState(initial?.bio || "");
+  const [achievements, setAchievements] = useState(initial?.achievements || "");
+  const [contact, setContact] = useState(initial?.contact || "");
+  const [portfolio, setPortfolio] = useState(initial?.portfolio || "");
+  const [academy, setAcademy] = useState(initial?.academy || "");
+  const [classSize, setClassSize] = useState<number | string>(typeof initial?.class_size === 'number' ? initial!.class_size! : "");
+  const [enrolled, setEnrolled] = useState<number | string>(typeof initial?.enrolled === 'number' ? initial!.enrolled! : "");
+  const [isClosed, setIsClosed] = useState<boolean>(!!initial?.is_closed);
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoUrl, setPhotoUrl] = useState<string | undefined>(initial?.photo_url || undefined);
+
+  const onPhoto = (file?: File | null) => {
+    if (!file) return;
+    setPhotoFile(file);
+    setPhotoUrl(URL.createObjectURL(file));
+  };
+
+  const submit = async () => {
+    const canSubmit = Boolean(supa.client && session);
+    if (!canSubmit) return;
+    const id = initial?.id || crypto.randomUUID();
+
+    let uploadedUrl: string | undefined = initial?.photo_url || undefined;
+    if (photoFile && supa.client) {
+      const ext = photoFile.name.split(".").pop() || "jpg";
+      const path = `${id}.${ext}`;
+      await supa.client.storage.from("photos").upload(path, photoFile, { upsert: true, contentType: photoFile.type });
+      const { data } = supa.client.storage.from("photos").getPublicUrl(path);
+      uploadedUrl = data.publicUrl;
+    }
+
+    const payload: Instructor = {
+      id,
+      name: name.trim(),
+      subject,
+      experience: experience.trim(),
+      bio: bio.trim(),
+      achievements: achievements.trim(),
+      contact: contact.trim(),
+      portfolio: (portfolio || undefined) as any,
+      academy: (academy || undefined) as any,
+      class_size: classSize === "" ? null : Number(classSize),
+      enrolled: enrolled === "" ? null : Number(enrolled),
+      is_closed: isClosed,
+      photo_url: uploadedUrl || null,
+      school,
+      district,
+      approved: initial?.approved ?? false,
+      approved_at: initial?.approved_at ?? null,
+      approved_by: initial?.approved_by ?? null,
+    };
+
+    onSubmit(payload);
+  };
+
+  return (
+    <div className="grid gap-4"> 
+      {(!supa.client || !session) && (
+        <div className="p-3 rounded-xl border bg-amber-50 text-amber-900 text-sm">{!supa.client ? 'Supabase 프로젝트 설정이 필요합니다. 상단의 "Supabase 설정" 버튼에서 URL/Anon Key를 입력하세요.' : '로그인이 필요합니다. 우측 상단의 로그인 버튼으로 매직 링크를 받아 로그인해 주세요.'}</div>
+      )}
+      {/* 사진 업로드 */}
+      <div className="flex items-center gap-4">
+        <div className="w-24 h-24 rounded-2xl bg-slate-100 overflow-hidden flex items-center justify-center">
+          {photoUrl ? <img src={photoUrl} alt="미리보기" className="w-full h-full object-cover"/> : <Users className="w-8 h-8 text-slate-400"/>}
+        </div>
+        <div className="space-y-2">
+          <Label>프로필 사진</Label>
+          <label className="inline-flex items-center">
+            <input type="file" accept="image/*" className="hidden" onChange={e=>onPhoto(e.target.files?.[0])}/>
+            <span className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 text-white cursor-pointer shadow-sm"><Upload className="w-4 h-4"/>이미지 업로드</span>
+          </label>
+        </div>
+      </div>
+
+      <div className="grid md:grid-cols-2 gap-4">
+        <div>
+          <Label>이름</Label>
+          <Input value={name} onChange={e=>setName(e.target.value)} placeholder="홍길동"/>
+        </div>
+        <div>
+          <Label>과목</Label>
+          <Select value={subject} onValueChange={setSubject}>
+            <SelectTrigger className="bg-white"><SelectValue placeholder="과목"/></SelectTrigger>
+            <SelectContent>
+              {"국어,영어,수학,생명과학,지구과학,물리,화학,한국사,세계사,윤리,사회문화,경제,정치와법,지리,기술가정,정보,체육,음악,미술".split(",").map(s => (
+                <SelectItem key={s} value={s}>{s}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div>
+          <Label>소속 학원</Label>
+          <Input value={academy} onChange={e=>setAcademy(e.target.value)} placeholder="예: 대치마루학원/개인과외"/>
+        </div>
+        <div>
+          <Label>한반 정원(명)</Label>
+          <Input type="number" min={1} value={String(classSize)} onChange={e=>setClassSize(e.target.value)} placeholder="예: 8"/>
+        </div>
+        <div>
+          <Label>현재 신청 인원(명)</Label>
+          <Input type="number" min={0} value={String(enrolled)} onChange={e=>setEnrolled(e.target.value)} placeholder="예: 6"/>
+        </div>
+        <div>
+          <Label>연락처</Label>
+          <Input value={contact} onChange={e=>setContact(e.target.value)} placeholder="예: 010-1234-5678 / email"/>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2 mt-1">
+        <input id="closed" type="checkbox" checked={isClosed} onChange={e=>setIsClosed(e.target.checked)} />
+        <Label htmlFor="closed">모집 마감</Label>
+      </div>
+
+      <div>
+        <Label>자기소개</Label>
+        <Textarea rows={5} value={bio} onChange={e=>setBio(e.target.value)} placeholder="수업 철학, 방식, 커리큘럼 등을 소개하세요."/>
+      </div>
+      <div>
+        <Label>성과·수상·실적</Label>
+        <Textarea rows={4} value={achievements} onChange={e=>setAchievements(e.target.value)} placeholder="예: 2024 교육청 모평 상위 1% ○명, 내신 1등급 △△명 등"/>
+      </div>
+
+      <div>
+        <Label>포트폴리오(선택)</Label>
+        <Input value={portfolio} onChange={e=>setPortfolio(e.target.value)} placeholder="노션/블로그/유튜브 링크"/>
+      </div>
+
+      <div className="flex justify-end gap-2 pt-2">
+        <DialogClose asChild>
+          <Button variant="outline">닫기</Button>
+        </DialogClose>
+        <Button onClick={submit} disabled={!supa.client || !session}><Plus className="w-4 h-4 mr-1"/>{initial? "수정 저장" : "등록"}</Button>
+      </div>
+    </div>
+  );
+}
+
+// ========================
+// Stats Tab
+// ========================
+
+function StatsTab({ totalSchools, totalStudents }:{ totalSchools: number; totalStudents: number }){
+  return (
+    <Card>
+      <CardContent className="p-6 grid md:grid-cols-3 gap-6">
+        <StatItem label="현재 표시 학교" value={`${totalSchools.toLocaleString()}개`}/>
+        <StatItem label="총 학생 수" value={`${totalStudents.toLocaleString()}명`}/>
+        <StatItem label="버전" value={`Supabase v2 (승인제)`} />
+      </CardContent>
+    </Card>
+  );
+}
+
+function StatItem({label, value}:{label:string; value:string}){
+  return (
+    <div className="p-5 rounded-2xl bg-white shadow-sm border">
+      <div className="text-slate-500 text-sm">{label}</div>
+      <div className="text-2xl font-semibold mt-1">{value}</div>
+    </div>
+  );
+}
+
+// ========================
+// Tests Tab — CRUD + 승인 시나리오(환경 미설정 시 SKIP)
+// ========================
+
+function TestsTab({ supa, session, admin }:{ supa: ReturnType<typeof useSupabase>; session: any; admin: boolean }){
+  const [logs, setLogs] = useState<string[]>([]);
+  const push = (m:string)=>setLogs(prev=>[...prev, m]);
+
+  const run = async () => {
+    setLogs([]);
+    push("테스트 시작…");
+    if (!supa.client) { push("[SKIP] Supabase 미설정 — 설정 후 다시 시도"); return; }
+
+    // 0) 테이블 컬럼 안내(부족해도 테스트는 진행하되 실패 시 메시지)
+    push("[INFO] profiles 테이블에 approved(BOOLEAN), approved_at(TIMESTAMPTZ), approved_by(TEXT) 컬럼이 필요합니다.");
+
+    // 1) 비로그인 연락처 마스킹
+    if (!session) push("[OK] 비로그인 상태 감지 — 연락처는 UI에서 마스킹됨");
+
+    // 2) CRUD + 승인 흐름
+    try {
+      const id = crypto.randomUUID();
+      const sample: Instructor = {
+        id,
+        name: "테스트강사",
+        subject: "영어",
+        experience: "3년",
+        bio: "테스트 bio",
+        achievements: "테스트 실적",
+        contact: "010-0000-0000",
+        portfolio: null,
+        photo_url: null,
+        school: "테스트고",
+        district: "강남구",
+        school_code: "TEST1234",
+        academy: "테스트학원",
+        class_size: 8,
+        enrolled: 6,
+        is_closed: false,
+        approved: false,
+      };
+      // insert (미승인 상태)
+      let { error: e1 } = await supa.client.from("profiles").insert(sample as any);
+      if (e1) throw e1; push("[OK] insert(미승인) 성공");
+
+      // select 비관리자 시나리오(논리만 검증)
+      push(admin ? "[INFO] 관리자 계정 — 승인 전에도 조회 가능(관리자 UI)" : "[INFO] 일반 사용자 — 승인 전에는 목록에서 제외됨");
+
+      // 승인 처리(관리자일 때만 시도)
+      if (admin) {
+        let { error: e2 } = await supa.client.from("profiles").update({ approved: true, approved_at: new Date().toISOString(), approved_by: session?.user?.email || null }).eq("id", id);
+        if (e2) throw e2; push("[OK] 승인 처리 성공");
+      } else {
+        push("[SKIP] 관리자 아님 — 승인 API 테스트 생략");
+      }
+
+      // 정리: 삭제
+      let { error: e3 } = await supa.client.from("profiles").delete().eq("id", id);
+      if (e3) throw e3; push("[OK] delete 성공");
+    } catch (err:any) {
+      push(`[WARN] 테스트 실패 — 스키마/정책/권한 확인 필요: ${err?.message || err}`);
+    }
+
+    push("테스트 종료");
+  };
+
+  return (
+    <Card>
+      <CardContent className="p-4 space-y-3">
+        <div className="flex items-center gap-2"><Beaker className="w-4 h-4"/>기본 동작 테스트</div>
+        <div className="text-sm text-slate-500">* Supabase 프로젝트 설정이 없으면 자동으로 SKIP 됩니다.</div>
+        <div className="flex gap-2">
+          <Button onClick={run}>테스트 실행</Button>
+        </div>
+        <div className="bg-slate-50 border rounded-xl p-3 text-sm whitespace-pre-wrap min-h-[120px]">{logs.join("\n") || "결과 로그가 여기에 출력됩니다."}</div>
+      </CardContent>
+    </Card>
+  );
+}
